@@ -44542,6 +44542,11 @@ var TERRAFORM_COMMON_PRICING_INPUTS = Object.freeze({
 });
 var TERRAFORM_RESOURCE_PRICING_INPUTS = Object.freeze({
   aws_ebs_volume: { type: "VolumeType" },
+  aws_pricingplanmanager_subscription: {
+    plan_family: "PlanFamily",
+    plan_tier: "PlanTier",
+    usage_level: "UsageLevel"
+  },
   aws_lb: { load_balancer_type: "Type" },
   aws_alb: { load_balancer_type: "Type" },
   aws_vpn_connection: { type: "Type" }
@@ -44566,6 +44571,7 @@ var RESOURCE_CHANGE_PRICING_INPUT_NAMES = /* @__PURE__ */ new Set([
   ...SPECIALIZED_PRICING_INPUT_NAMES
 ]);
 var TYPE_ONLY_TEMPLATE_PRICING_RESOURCES = /* @__PURE__ */ new Set([
+  "AWS::CloudFront::Distribution",
   "AWS::S3::Bucket",
   "AWS::SQS::Queue",
   "AWS::SNS::Topic",
@@ -45113,7 +45119,10 @@ function supportsTemplateProjection(resourceType) {
 }
 function projectTemplatePricingInputs(resourceType, properties, options = {}) {
   if (!supportsTemplateProjection(resourceType)) return [];
-  const projections = directProjections(properties, TEMPLATE_PRICING_INPUTS);
+  const projections = directProjections(
+    properties,
+    resourceType === "AWS::PricingPlanManager::Subscription" ? { PlanFamily: "PlanFamily", PlanTier: "PlanTier", UsageLevel: "UsageLevel" } : TEMPLATE_PRICING_INPUTS
+  );
   if ([
     "AWS::S3::BucketAccelerateConfiguration",
     "AWS::S3::BucketIntelligentTieringConfiguration",
@@ -45336,7 +45345,7 @@ function projectTemplatePricingInputs(resourceType, properties, options = {}) {
   }
   if (resourceType === "AWS::CloudFront::Distribution") {
     const distributionConfig = record2(properties.DistributionConfig);
-    const unresolvedDistributionConfig = distributionConfig?.PriceClass === void 0 && containsUnresolvedTemplateExpression(properties.DistributionConfig);
+    const unresolvedDistributionConfig = distributionConfig ? Object.keys(distributionConfig).some((key) => key === "Ref" || key.startsWith("Fn::")) : containsUnresolvedTemplateExpression(properties.DistributionConfig);
     setProjection(
       projections,
       "PriceClass",
