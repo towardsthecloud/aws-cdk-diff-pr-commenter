@@ -45443,15 +45443,17 @@ var unknownInputSchema = external_exports.object({
   path: boundedString,
   reason: unknownReasonSchema
 }).strict();
+var subscriptionCoverage = external_exports.enum(["flat-rate", "pay-as-you-go", "unknown"]).optional();
 var pricingInputSideSchema = external_exports.discriminatedUnion("state", [
   external_exports.object({ state: external_exports.literal("absent") }).strict(),
-  external_exports.object({ state: external_exports.literal("known"), inputs: pricingInputsSchema }).strict(),
+  external_exports.object({ state: external_exports.literal("known"), subscriptionCoverage, inputs: pricingInputsSchema }).strict(),
   external_exports.object({
     state: external_exports.literal("partial"),
+    subscriptionCoverage,
     inputs: pricingInputsSchema,
     unknowns: external_exports.array(unknownInputSchema).min(1).max(128)
   }).strict(),
-  external_exports.object({ state: external_exports.literal("unknown"), reason: unknownReasonSchema }).strict()
+  external_exports.object({ state: external_exports.literal("unknown"), subscriptionCoverage, reason: unknownReasonSchema }).strict()
 ]);
 var resourceChangeSchema = external_exports.object({
   identity: external_exports.object({
@@ -45504,8 +45506,12 @@ function assertPricingSideInvariants(side) {
 function assertChangeInvariants(resourceChangeSet) {
   const addresses = /* @__PURE__ */ new Set();
   for (const resourceChange of resourceChangeSet.changes) {
-    assertPricingSideInvariants(resourceChange.old);
-    assertPricingSideInvariants(resourceChange.new);
+    for (const side of [resourceChange.old, resourceChange.new]) {
+      assertPricingSideInvariants(side);
+      if (side.state !== "absent" && side.subscriptionCoverage !== void 0 && !["aws_cloudfront_distribution", "AWS::CloudFront::Distribution"].includes(resourceChange.identity.resourceType)) {
+        throw new Error("Only CloudFront distributions can declare subscription coverage");
+      }
+    }
     if (addresses.has(resourceChange.identity.address)) {
       throw new Error(`Duplicate resource identity '${resourceChange.identity.address}'`);
     }
@@ -45705,6 +45711,17 @@ var fs = __toESM(require("fs"));
 var path = __toESM(require("path"));
 var import_node_util = require("util");
 
+// src/resource-changes/cloudfront.ts
+function withSubscriptionCoverage(side, staging, distribution, targets) {
+  if (side.state === "absent" || targets.includes(void 0)) return side;
+  if (staging !== void 0 && typeof staging !== "boolean") return side;
+  const matches = targets.filter((target) => target === distribution).length;
+  if (staging === true) {
+    return matches || !distribution && targets.length ? side : { ...side, subscriptionCoverage: "pay-as-you-go" };
+  }
+  return matches === 1 ? { ...side, subscriptionCoverage: "flat-rate" } : side;
+}
+
 // src/resource-changes/embedded-inputs.ts
 var TASK_DEFINITION_INPUTS = ["Cpu", "Memory", "CpuArchitecture", "OperatingSystemFamily", "EphemeralStorageSize"];
 var TASK_DEFINITION_EMBEDDING = {
@@ -45882,6 +45899,10 @@ function templateDependencySnapshot(resource, template) {
       (name) => !visitedResources.has(name) && Object.getOwnPropertyDescriptor(resourceDefinitions, name) !== void 0
     );
     if (!resourceName) break;
+    if (resource.Type === "AWS::PricingPlanManager::Subscription" && template?.Resources?.[resourceName]?.Type === "AWS::CloudFront::Distribution") {
+      references.definitions.delete(resourceName);
+      continue;
+    }
     visitedResources.add(resourceName);
     collectTemplateDependencyReferences(resourceDefinitions[resourceName], references);
   }
@@ -45971,8 +45992,77 @@ function launchTemplateSide(properties, template, context3) {
   };
   return ownPricingSide(withPublicImagePath(instance, template), template, { ...context3, logicalId: reference });
 }
+function arnFragment(value) {
+  if (typeof value === "string") return value.includes("$") ? void 0 : value;
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 1) return void 0;
+  const expression = value;
+  if (typeof expression.Ref === "string" && /^[A-Za-z0-9:]+$/.test(expression.Ref)) return `\${${expression.Ref}}`;
+  const attribute = expression["Fn::GetAtt"];
+  if (Array.isArray(attribute) && attribute.length === 2 && attribute.every((part) => typeof part === "string" && /^[A-Za-z0-9]+$/.test(part))) {
+    return `\${${attribute[0]}.${attribute[1]}}`;
+  }
+  return void 0;
+}
+function templateArn(value) {
+  const direct = arnFragment(value);
+  if (direct !== void 0) return direct;
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 1) return void 0;
+  const expression = value;
+  const join2 = expression["Fn::Join"];
+  if (Array.isArray(join2) && join2.length === 2 && join2[0] === "" && Array.isArray(join2[1])) {
+    const parts = join2[1].map(arnFragment);
+    return parts.includes(void 0) ? void 0 : parts.join("");
+  }
+  const sub = expression["Fn::Sub"];
+  if (typeof sub === "string") return sub;
+  if (!Array.isArray(sub) || sub.length !== 2 || typeof sub[0] !== "string") return void 0;
+  const bindings = sub[1];
+  if (!bindings || typeof bindings !== "object" || Array.isArray(bindings)) return void 0;
+  let result = "";
+  let offset = 0;
+  for (const match of sub[0].matchAll(/\$\{([^}]+)\}/g)) {
+    const replacement = Object.getOwnPropertyDescriptor(bindings, match[1]) ? arnFragment(bindings[match[1]]) : match[0];
+    if (replacement === void 0) return void 0;
+    result += sub[0].slice(offset, match.index) + replacement;
+    offset = match.index + match[0].length;
+  }
+  return result + sub[0].slice(offset);
+}
+function distributionReference(arn, account) {
+  if (typeof arn !== "string") return void 0;
+  const match = /^arn:(?:aws|\$\{AWS::Partition\}):cloudfront::(\$\{AWS::AccountId\}|\d{12}):distribution\/\$\{([A-Za-z0-9]+)(?:\.Id)?\}$/.exec(
+    arn
+  );
+  return match && (match[1].startsWith("$") || match[1] === account) ? match[2] : void 0;
+}
+function isCompanionArn(arn, template) {
+  if (!arn) return false;
+  if (/^arn:(?:aws|\$\{AWS::Partition\}):(?:wafv2:|route53:|cloudfront::(?:\d{12}|\$\{AWS::AccountId\}):key-value-store\/)/.test(
+    arn
+  ))
+    return true;
+  const match = /^\$\{([A-Za-z0-9]+)\.Arn\}$/.exec(arn);
+  const type = match && template?.Resources?.[match[1]]?.Type;
+  return type === "AWS::WAFv2::WebACL" || type === "AWS::CloudFront::KeyValueStore";
+}
+function distributionSide(side, resource, template, context3) {
+  if (template?.Transform !== void 0 || template?.[INHERITED_NESTED_TRANSFORMS] || resource.Condition || resource[INHERITED_NESTED_CONDITION])
+    return side;
+  const account = /^aws:\/\/(\d{12})\//.exec(context3.stackName)?.[1];
+  const targets = Object.values(templateResources(template)).filter((subscription) => subscription?.Type === "AWS::PricingPlanManager::Subscription").map((subscription) => {
+    const arns = subscription?.Properties?.ResourceArns;
+    if (subscription?.Properties?.PlanFamily !== "CloudFront" || subscription.Condition || subscription[INHERITED_NESTED_CONDITION] || !Array.isArray(arns))
+      return void 0;
+    const candidates = arns.map(templateArn).filter((arn) => !isCompanionArn(arn, template));
+    return candidates.length === 1 ? distributionReference(candidates[0], account) : void 0;
+  });
+  const config2 = resource.Properties?.DistributionConfig;
+  if (config2 && Object.keys(config2).some((key) => key === "Ref" || key.startsWith("Fn::"))) return side;
+  return withSubscriptionCoverage(side, config2?.Staging, context3.logicalId, targets);
+}
 function pricingSide(resource, template, context3) {
   const side = ownPricingSide(withPublicImagePath(resource, template), template, context3);
+  if (resource.Type === "AWS::CloudFront::Distribution") return distributionSide(side, resource, template, context3);
   if (resource.Type === "AWS::AutoScaling::AutoScalingGroup") {
     const instances = launchTemplateSide(resource.Properties ?? {}, template, context3);
     return instances ? embedResolvedInputs(side, instances, LAUNCH_TEMPLATE_EMBEDDING) : side;
@@ -46410,7 +46500,11 @@ function buildParsedTemplateResourceChangeDraft(options, parsedChanges) {
         },
         change: "add",
         old: { state: "absent" },
-        new: pricingSide(newResource, afterTemplate, { logicalId, previousTemplate: { template: beforeTemplate } })
+        new: pricingSide(newResource, afterTemplate, {
+          stackName,
+          logicalId,
+          previousTemplate: { template: beforeTemplate }
+        })
       });
       continue;
     }
@@ -46426,7 +46520,7 @@ function buildParsedTemplateResourceChangeDraft(options, parsedChanges) {
             resourceType: oldResource.Type
           },
           change: "delete",
-          old: snapshotsOnRemoval || replacementSnapshots ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(oldResource, beforeTemplate, { logicalId: oldIdentityLogicalId }),
+          old: snapshotsOnRemoval || replacementSnapshots ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(oldResource, beforeTemplate, { stackName, logicalId: oldIdentityLogicalId }),
           new: { state: "absent" }
         });
       }
@@ -46438,7 +46532,11 @@ function buildParsedTemplateResourceChangeDraft(options, parsedChanges) {
         },
         change: "add",
         old: { state: "absent" },
-        new: pricingSide(newResource, afterTemplate, { logicalId, previousTemplate: { template: beforeTemplate } })
+        new: pricingSide(newResource, afterTemplate, {
+          stackName,
+          logicalId,
+          previousTemplate: { template: beforeTemplate }
+        })
       });
       continue;
     }
@@ -46453,8 +46551,12 @@ function buildParsedTemplateResourceChangeDraft(options, parsedChanges) {
         resourceType: resource.Type
       },
       change,
-      old: oldResource ? replacementLifecycleUnknown || snapshotsOnRemoval ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(oldResource, beforeTemplate, { logicalId: oldLogicalId ?? logicalId }) : { state: "absent" },
-      new: newResource ? replacementLifecycleUnknown ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(newResource, afterTemplate, { logicalId, previousTemplate: { template: beforeTemplate } }) : { state: "absent" }
+      old: oldResource ? replacementLifecycleUnknown || snapshotsOnRemoval ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(oldResource, beforeTemplate, { stackName, logicalId: oldLogicalId ?? logicalId }) : { state: "absent" },
+      new: newResource ? replacementLifecycleUnknown ? { state: "unknown", reason: "not-in-artifact" } : pricingSide(newResource, afterTemplate, {
+        stackName,
+        logicalId,
+        previousTemplate: { template: beforeTemplate }
+      }) : { state: "absent" }
     });
   }
   return {
